@@ -39,14 +39,45 @@ elsewhere.
 `chats`/`messages`-only queries — the gap only became visible once a
 consumer actually needed `wdb.*`.
 
-**`SetMaxOpenConns(1)` / `SetMaxIdleConns(1)` are load-bearing, not
-incidental.** `ATTACH` is per-connection SQLite state. If the pool opened a
+**Read-only did not stop it from reading the WhatsApp session, so an
+authorizer enforces a table allowlist.** Attaching `whatsapp.db` exposed
+`whatsmeow_device` (noise/identity/signed-pre-key private keys, ADV secret),
+`whatsmeow_sessions`, `_pre_keys`, `_sender_keys`, `_app_state_sync_keys`,
+`_message_secrets` and the rest, which is enough to take over the account.
+`messages.media_key` similarly decrypts any media on the CDN. `mode=ro` does
+nothing about reads, and parsing SQL text for table names loses to aliases,
+CTEs and quoting. So `queryAuthorizer` is installed with
+`sqlite3_set_authorizer` on every query connection, and SQLite consults it at
+prepare time for every table actually read, whatever the SQL looks like.
+It is an allowlist (`queryMainAllowedTables`, `queryWdbAllowedTables`), not
+a denylist, so a table whatsmeow adds later stays unreadable until someone
+lists it. `media_key` returns `SQLITE_IGNORE`, which reads as `NULL`, so
+`SELECT * FROM messages` keeps working. PRAGMA, ATTACH and all other actions
+are denied.
+
+One subtlety cost a test failure: for a read that touches no column
+(`count(*)`), SQLite passes the schema name *only as written in the SQL*, so
+`SELECT count(*) FROM whatsmeow_device` arrives with `dbName == ""`. A rule
+that only checks `dbName == "wdb"` lets it through. An empty `dbName` is
+checked against the table name alone, which works because the two databases'
+table names don't overlap. `pragma_*` and other eponymous virtual tables
+show up as reads of `main`, which is why `main` is an allowlist too.
+`query_test.go` covers these bypass shapes.
+
+**`ATTACH` and the authorizer live in a driver `ConnectHook`** (custom driver
+`sqlite3_query`). `ATTACH` runs first, because the authorizer denies it. The
+hook runs on every physical connection the pool opens, so each one gets both
+the attach and the authorizer.
+
+**`SetMaxOpenConns(1)` / `SetMaxIdleConns(1)` were load-bearing before the
+`ConnectHook`.** `ATTACH` is per-connection SQLite state. If the pool opened a
 second physical connection under load, queries against `wdb.*` would
 intermittently fail with "no such table" on whichever connection didn't run
-the `ATTACH`. `store.go` already does this for the same reason (see its own
-comment); `query.go` mirrors it deliberately, not by copy-paste accident —
-if you ever "simplify" this to let the pool scale, the `wdb` join breaks
-silently under concurrency.
+the `ATTACH`. `store.go` still does this for that reason. On `queryDB` the `ConnectHook`
+now attaches on every connection, so the cap is kept only to stop ad-hoc
+queries from competing with `MessageStore`'s writer. Never move the `ATTACH`
+or the authorizer back to a one-off `db.Exec`. A second pooled connection
+would then have neither, and it would be unrestricted.
 
 ## `typing=true` on `/ws/messages` (`broadcaster.go`, `handlers.go`, `main.go`)
 

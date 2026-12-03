@@ -284,6 +284,13 @@ Not intended to be reachable beyond localhost.
 `wdb.whatsmeow_contacts` and `wdb.whatsmeow_lid_map` (e.g. to resolve an `@lid`
 chat JID to the underlying phone-number JID).
 
+Readable tables are an allowlist: `chats`, `messages`, `client_last_seen`,
+`sqlite_master`, `json_each`/`json_tree`, `wdb.whatsmeow_contacts` and
+`wdb.whatsmeow_lid_map`. Every other `whatsapp.db` table (the device keys,
+Signal sessions, pre-keys, sender keys, app-state keys and so on) fails with
+`access to … is prohibited` / `not authorized`, as do `PRAGMA`s and
+`pragma_*` functions. `messages.media_key` always reads as `NULL`.
+
 | Field | Default | Description |
 |---|---|---|
 | `sql` | required | Must start with `SELECT` or `WITH`. Single statement only |
@@ -291,7 +298,8 @@ chat JID to the underlying phone-number JID).
 | `limit` | 500 | Max rows returned (max 5000) |
 
 Enforcement is layered: the connection itself is opened `mode=ro&_query_only=1`
-(SQLite refuses writes at the driver level regardless of the SQL text), and the
+(SQLite refuses writes at the driver level regardless of the SQL text), an
+SQLite authorizer enforces the table allowlist at prepare time, and the
 handler additionally rejects anything not starting with `SELECT`/`WITH` and any
 multi-statement input. Queries time out after 5s.
 

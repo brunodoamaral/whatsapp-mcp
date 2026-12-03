@@ -10,35 +10,144 @@ import (
 	"strings"
 	"time"
 
-	_ "github.com/mattn/go-sqlite3"
+	"github.com/mattn/go-sqlite3"
 )
 
 // queryDB is a dedicated, read-only handle onto store/messages.db, separate from
 // MessageStore's read-write connection. mode=ro and _query_only=1 make write
 // statements fail at the SQLite driver level regardless of what the SQL parsing
 // below catches, so this is safe even if the string checks below have a gap.
+//
+// Read-only is not enough on its own: whatsapp.db (attached as wdb) also holds
+// the WhatsApp session — the device's noise/identity/pre-keys, Signal sessions,
+// sender keys, app-state sync keys, message secrets — and messages.media_key
+// decrypts media on the CDN. Reading any of that is account takeover, not just a
+// leak. queryAuthorizer enforces an allowlist for every statement prepared on
+// this connection.
 var queryDB *sql.DB
 
+const queryDriverName = "sqlite3_query"
+
+// Tables /api/query may read, per schema. Both are allowlists, so a table
+// added to either database later stays unreadable until it is listed here.
+//
+// Everything else in whatsapp.db (whatsmeow_device, _identity_keys, _pre_keys,
+// _sessions, _sender_keys, _app_state_*, _message_secrets, _privacy_tokens,
+// _nct_salt, _retry_buffer, _event_buffer, sqlite_master...) is denied. In main
+// this also keeps out eponymous virtual tables other than json_each/json_tree
+// (pragma_*, and sqlite_dbpage/dbstat if a build ever enables them, which would
+// read wdb's raw pages).
+var queryMainAllowedTables = map[string]bool{
+	"chats":            true,
+	"messages":         true,
+	"client_last_seen": true,
+	"sqlite_master":    true,
+	"sqlite_schema":    true,
+	"json_each":        true,
+	"json_tree":        true,
+}
+
+var queryWdbAllowedTables = map[string]bool{
+	"whatsmeow_contacts": true,
+	"whatsmeow_lid_map":  true,
+}
+
+// queryHiddenColumns are main-database columns that read as NULL rather than
+// failing the query, so `SELECT * FROM messages` keeps working.
+var queryHiddenColumns = map[string]map[string]bool{
+	"messages": {"media_key": true},
+}
+
+// sqliteRecursive is SQLITE_RECURSIVE (recursive CTE); go-sqlite3 leaves the
+// constant commented out.
+const sqliteRecursive = 33
+
+// queryAuthorizer is installed with sqlite3_set_authorizer on every queryDB
+// connection, so it is checked by SQLite itself at prepare time, whatever the
+// SQL text looks like (aliases, views, subqueries, CTEs all resolve to the same
+// SQLITE_READ callbacks). It is an allowlist: any action not listed is denied.
+// For SQLITE_READ, arg1 is the table, arg2 the column ("" for a table read with
+// no column, e.g. count(*)), and dbName the schema ("main", "wdb").
+//
+// For a column-less read SQLite passes the schema only as written in the SQL,
+// so `SELECT count(*) FROM whatsmeow_device` arrives with dbName "" even though
+// it resolves to wdb. An empty dbName is therefore checked against the table
+// name alone; whatsapp.db's and messages.db's table names don't overlap.
+func queryAuthorizer(action int, arg1, arg2, dbName string) int {
+	switch action {
+	case sqlite3.SQLITE_SELECT, sqliteRecursive:
+		return sqlite3.SQLITE_OK
+	case sqlite3.SQLITE_FUNCTION:
+		if strings.EqualFold(arg2, "load_extension") {
+			return sqlite3.SQLITE_DENY
+		}
+		return sqlite3.SQLITE_OK
+	case sqlite3.SQLITE_READ:
+		table := strings.ToLower(arg1)
+		var allowed bool
+		switch strings.ToLower(dbName) {
+		case "main":
+			allowed = queryMainAllowedTables[table]
+		case "wdb":
+			allowed = queryWdbAllowedTables[table]
+		case "":
+			allowed = queryMainAllowedTables[table] || queryWdbAllowedTables[table]
+		}
+		if !allowed {
+			return sqlite3.SQLITE_DENY
+		}
+		if queryHiddenColumns[table][strings.ToLower(arg2)] {
+			return sqlite3.SQLITE_IGNORE
+		}
+		return sqlite3.SQLITE_OK
+	}
+	// PRAGMA (including pragma_* table-valued functions), ATTACH/DETACH and
+	// every write/DDL action.
+	return sqlite3.SQLITE_DENY
+}
+
+func init() {
+	sql.Register(queryDriverName, &sqlite3.SQLiteDriver{
+		ConnectHook: func(conn *sqlite3.SQLiteConn) error {
+			// ATTACH runs before the authorizer is installed (the authorizer
+			// denies ATTACH). Doing it here rather than once on the *sql.DB
+			// means every physical connection the pool opens has wdb.
+			if _, err := conn.Exec(`ATTACH DATABASE 'file:`+queryWdbPath+`?mode=ro' AS wdb`, nil); err != nil {
+				fmt.Printf("Warning: could not attach whatsapp.db to query database: %v\n", err)
+			}
+			conn.RegisterAuthorizer(queryAuthorizer)
+			return nil
+		},
+	})
+}
+
+// queryWdbPath is read by the ConnectHook; a var so tests can point it elsewhere.
+var queryWdbPath = "store/whatsapp.db"
+
 func initQueryDB() error {
-	db, err := sql.Open("sqlite3", "file:store/messages.db?mode=ro&_query_only=1&_busy_timeout=5000")
+	db, err := openQueryDB("store/messages.db")
 	if err != nil {
-		return fmt.Errorf("failed to open read-only query database: %v", err)
+		return err
+	}
+	queryDB = db
+	return nil
+}
+
+func openQueryDB(messagesPath string) (*sql.DB, error) {
+	db, err := sql.Open(queryDriverName, "file:"+messagesPath+"?mode=ro&_query_only=1&_busy_timeout=5000")
+	if err != nil {
+		return nil, fmt.Errorf("failed to open read-only query database: %v", err)
 	}
 	if err := db.Ping(); err != nil {
-		return fmt.Errorf("failed to ping read-only query database: %v", err)
+		db.Close()
+		return nil, fmt.Errorf("failed to ping read-only query database: %v", err)
 	}
-	// ATTACH is per-connection state, so the pool must never open a second
-	// physical connection without it — mirrors the discipline in store.go.
+	// The ConnectHook attaches wdb on every connection, but one connection
+	// still keeps this from competing with MessageStore's writer.
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxLifetime(0)
-
-	if _, err := db.Exec(`ATTACH DATABASE 'file:store/whatsapp.db?mode=ro' AS wdb`); err != nil {
-		fmt.Printf("Warning: could not attach whatsapp.db to query database: %v\n", err)
-	}
-
-	queryDB = db
-	return nil
+	return db, nil
 }
 
 const (
