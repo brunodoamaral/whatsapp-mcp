@@ -592,3 +592,27 @@ Guardrails kept after the incident: the service is capped via user drop-in
 earlyoom runs host-wide. Note that sitting at `MemoryHigh` throttles the bridge into
 multi-second `Node handling took …` stalls long before `MemoryMax` kills it, so treat
 those warnings as a memory signal too.
+
+## Media download (`media.go`)
+
+**One code path.** `/api/download`, `/api/media` and the voice-note pipeline
+all go through `MediaFetcher.Fetch`. Don't add another downloader.
+
+**File layout: `store/<chat_jid>/<message_id>_<name>`.** A document's name is
+chosen by its sender, so `mediaFilePath` reduces it to one path element (no
+`/`, `\`, `..`, control characters) and checks that the result stays inside
+`store/`. The message id keeps two `invoice.pdf` files, or two images received
+in the same second, from sharing one file. Files downloaded before this change
+(`store/<chat>/<name>`) are not used, except that `localMediaPath` still reads
+the old path for voice notes, whose names the bridge generated. Downloads go
+to a temp file and are renamed into place, one per message at a time
+(singleflight).
+
+**Expired media is requested from the phone, transparently.** On a CDN
+403/404/410, `Fetch(askPhone=true)` sends a media-retry receipt
+(`MediaRetrier`), waits up to 30 s for `*events.MediaRetry`, downloads from the
+fresh path and saves it to `messages.url`. Concurrent requests for one message
+share one receipt. All `*events.MediaRetry` go to `MediaRetrier.HandleEvent`.
+The voice-note pipeline calls `Fetch(askPhone=false)` in its retry loop (a 403
+right after arrival is often CDN propagation) and only then asks the phone,
+off the download worker, with the row in `retrying`.

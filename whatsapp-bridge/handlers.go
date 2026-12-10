@@ -3,9 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"mime"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
@@ -45,11 +49,12 @@ func splitAndTrim(s, sep string) []string {
 }
 
 // startRESTServer initialises the chi router with all API routes and starts the server.
-func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, broadcaster *MessageBroadcaster, registry *ClientRegistry, port int) {
+func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, fetcher *MediaFetcher, broadcaster *MessageBroadcaster, registry *ClientRegistry, port int) {
 	r := chi.NewRouter()
 
 	r.Post("/api/send", makeSendHandler(client))
-	r.Post("/api/download", makeDownloadHandler(client, messageStore))
+	r.Post("/api/download", makeDownloadHandler(fetcher))
+	r.Get("/api/media", makeMediaHandler(fetcher))
 	r.Get("/api/search", makeSearchHandler(messageStore))
 	r.Post("/api/chats/{jid}/mute", makeMuteHandler(messageStore))
 	r.Get("/api/chats/{jid}/messages", makeGetMessagesHandler(messageStore))
@@ -103,7 +108,7 @@ func makeSendHandler(client *whatsmeow.Client) http.HandlerFunc {
 	}
 }
 
-func makeDownloadHandler(client *whatsmeow.Client, messageStore *MessageStore) http.HandlerFunc {
+func makeDownloadHandler(fetcher *MediaFetcher) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req DownloadMediaRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -116,29 +121,83 @@ func makeDownloadHandler(client *whatsmeow.Client, messageStore *MessageStore) h
 			return
 		}
 
-		success, mediaType, filename, path, err := downloadMedia(client, messageStore, req.MessageID, req.ChatJID)
-
+		mf, err := fetcher.Fetch(r.Context(), req.MessageID, req.ChatJID, true)
 		w.Header().Set("Content-Type", "application/json")
-
-		if !success || err != nil {
-			errMsg := "Unknown error"
-			if err != nil {
-				errMsg = err.Error()
-			}
-			w.WriteHeader(http.StatusInternalServerError)
+		if err != nil {
+			w.WriteHeader(mediaErrorStatus(err))
 			json.NewEncoder(w).Encode(DownloadMediaResponse{
 				Success: false,
-				Message: fmt.Sprintf("Failed to download media: %s", errMsg),
+				Message: fmt.Sprintf("Failed to download media: %s", err),
 			})
 			return
 		}
-
+		absPath, _ := filepath.Abs(mf.Path)
 		json.NewEncoder(w).Encode(DownloadMediaResponse{
 			Success:  true,
-			Message:  fmt.Sprintf("Successfully downloaded %s media", mediaType),
-			Filename: filename,
-			Path:     path,
+			Message:  fmt.Sprintf("Successfully downloaded %s media", mf.MediaType),
+			Filename: filepath.Base(mf.Path),
+			Path:     absPath,
 		})
+	}
+}
+
+// makeMediaHandler serves a message's media bytes, downloading it first (and
+// asking the phone to re-upload it if it expired) when it isn't cached.
+func makeMediaHandler(fetcher *MediaFetcher) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		id, chatJID := q.Get("message_id"), q.Get("chat_jid")
+		if id == "" || chatJID == "" {
+			http.Error(w, "message_id and chat_jid are required", http.StatusBadRequest)
+			return
+		}
+		mf, err := fetcher.Fetch(r.Context(), id, chatJID, true)
+		if err != nil {
+			http.Error(w, err.Error(), mediaErrorStatus(err))
+			return
+		}
+		f, err := os.Open(mf.Path)
+		if err != nil {
+			http.Error(w, "media file unreadable", http.StatusInternalServerError)
+			return
+		}
+		defer f.Close()
+		st, err := f.Stat()
+		if err != nil {
+			http.Error(w, "media file unreadable", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", mediaContentType(mf, f))
+		w.Header().Set("X-Media-Type", mf.MediaType)
+		w.Header().Set("X-Filename", url.PathEscape(mf.Filename))
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		http.ServeContent(w, r, "", st.ModTime(), f)
+	}
+}
+
+// mediaContentType guesses from the extension, then from the first bytes
+// (no mimetype is stored for messages).
+func mediaContentType(mf MediaFile, f *os.File) string {
+	if ct := mime.TypeByExtension(strings.ToLower(filepath.Ext(mf.Filename))); ct != "" {
+		return ct
+	}
+	head := make([]byte, 512)
+	n, _ := f.ReadAt(head, 0)
+	return http.DetectContentType(head[:n])
+}
+
+func mediaErrorStatus(err error) int {
+	switch {
+	case errors.Is(err, errMessageNotFound), errors.Is(err, errNotMedia):
+		return http.StatusNotFound
+	case errors.Is(err, errMediaGone):
+		return http.StatusGone
+	case errors.Is(err, errPhoneTimeout):
+		return http.StatusGatewayTimeout
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return http.StatusGatewayTimeout
+	default:
+		return http.StatusBadGateway
 	}
 }
 

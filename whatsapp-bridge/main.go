@@ -268,7 +268,9 @@ func main() {
 	// The voice-note pipeline exists before any message can arrive, so the
 	// offline backlog delivered on connect is held for its transcript like
 	// any live voice note. Its workers start once connected (see below).
-	audioPipeline = NewAudioPipeline(client, messageStore)
+	mediaRetrier := NewMediaRetrier(client, messageStore.db)
+	mediaFetcher := NewMediaFetcher(client, messageStore.db, mediaRetrier)
+	audioPipeline = NewAudioPipeline(mediaFetcher, messageStore)
 	audioPipeline.Prepare()
 	audioPipeline.onSettled = func(id, chatJID, status string) {
 		broadcaster.Release(chatJID, id, status)
@@ -297,9 +299,7 @@ func main() {
 			tracef("Syncing Contacts!")
 
 		case *events.MediaRetry:
-			if audioPipeline != nil {
-				audioPipeline.HandleMediaRetryEvent(v)
-			}
+			mediaRetrier.HandleEvent(v)
 
 		case *events.ChatPresence:
 			// v.IsFromMe means the update is about our own account: another
@@ -498,7 +498,7 @@ func main() {
 	startPprofServer()
 
 	// Start REST API server
-	startRESTServer(client, messageStore, broadcaster, registry, 8080)
+	startRESTServer(client, messageStore, mediaFetcher, broadcaster, registry, 8080)
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)

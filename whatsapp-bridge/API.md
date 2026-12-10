@@ -53,7 +53,29 @@ Response:
 }
 ```
 
-Files are saved under `store/{chat_jid_colons_replaced}/` and cached (re-downloading the same message returns the existing file).
+Files are saved as `store/{chat_jid_colons_replaced}/{message_id}_{name}` and cached (re-downloading the same message returns the existing file). `name` is the recorded filename reduced to one safe path element (a document's name comes from its sender). When the file has expired from WhatsApp's servers (403/404/410), the bridge asks the phone to re-upload it and waits up to 30 s; see the status codes under `GET /api/media`.
+
+## Get media bytes
+
+```
+GET /api/media?chat_jid=120363000000000000@g.us&message_id=ABCDEF123
+```
+
+Downloads the media like `/api/download` (cache, then CDN, then a re-upload request to the phone) and streams the file. Supports `Range`.
+
+| Header | Meaning |
+|---|---|
+| `Content-Type` | Guessed from the filename extension, else sniffed from the bytes |
+| `X-Media-Type` | `image`, `video`, `audio` or `document` |
+| `X-Filename` | Recorded filename, URL-escaped (sender-supplied for documents: display only) |
+
+| Status | Meaning |
+|---|---|
+| 400 | `chat_jid` or `message_id` missing |
+| 404 | Unknown message, or not a downloadable media message (stickers, links, …) |
+| 410 | Gone: expired on WhatsApp's servers and the phone could not re-upload it |
+| 504 | The phone did not answer the re-upload request in time (offline); retry later |
+| 502 | Other download failure |
 
 ---
 

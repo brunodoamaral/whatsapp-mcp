@@ -12,11 +12,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"go.mau.fi/whatsmeow"
-	"go.mau.fi/whatsmeow/proto/waMmsRetry"
-	"go.mau.fi/whatsmeow/types"
-	"go.mau.fi/whatsmeow/types/events"
 )
 
 // Voice-note transcription pipeline.
@@ -42,10 +37,6 @@ const (
 	tsFailed     = "failed"     // ffmpeg/whisper error, retried on next sweep
 	tsRetrying   = "retrying"   // asked the sender's phone to re-upload, awaiting response
 )
-
-// mediaRetryTimeout bounds how long we wait for the sender's phone to answer
-// a SendMediaRetryReceipt before giving up and marking the row terminal.
-const mediaRetryTimeout = 30 * time.Second
 
 const (
 	// repeatRunLimit truncates a transcript at the point where whisper falls
@@ -112,9 +103,9 @@ type audioJob struct {
 
 // AudioPipeline downloads and transcribes voice notes in the background.
 type AudioPipeline struct {
-	client *whatsmeow.Client
-	store  *MessageStore
-	cfg    transcribeConfig
+	fetcher *MediaFetcher // nil only in the offline backfill
+	store   *MessageStore
+	cfg     transcribeConfig
 
 	downloads   chan audioJob
 	transcripts chan audioJob
@@ -122,36 +113,20 @@ type AudioPipeline struct {
 	stop        chan struct{}
 	stopOnce    sync.Once
 
-	retryMu      sync.Mutex
-	pendingRetry map[string]*mediaRetryState // messageID -> state, awaiting a MediaRetry event
-
 	// onSettled is called when a voice note reaches a terminal state for the
 	// purpose of broadcasting (done, empty, no_media, failed), to release its
 	// held broadcast. nil when nothing is listening (backfill).
 	onSettled func(id, chatJID, status string)
 }
 
-// mediaRetryState carries what's needed to finish a download once the
-// sender's phone answers a SendMediaRetryReceipt with a fresh DirectPath.
-type mediaRetryState struct {
-	chatJID       string
-	mediaType     string
-	filename      string
-	mediaKey      []byte
-	fileSHA256    []byte
-	fileEncSHA256 []byte
-	timer         *time.Timer
-}
-
-func NewAudioPipeline(client *whatsmeow.Client, store *MessageStore) *AudioPipeline {
+func NewAudioPipeline(fetcher *MediaFetcher, store *MessageStore) *AudioPipeline {
 	return &AudioPipeline{
-		client:       client,
-		store:        store,
-		cfg:          loadTranscribeConfig(),
-		downloads:    make(chan audioJob, 256),
-		transcripts:  make(chan audioJob, 256),
-		stop:         make(chan struct{}),
-		pendingRetry: make(map[string]*mediaRetryState),
+		fetcher:     fetcher,
+		store:       store,
+		cfg:         loadTranscribeConfig(),
+		downloads:   make(chan audioJob, 256),
+		transcripts: make(chan audioJob, 256),
+		stop:        make(chan struct{}),
 	}
 }
 
@@ -279,18 +254,15 @@ func (p *AudioPipeline) download(job audioJob) {
 	}
 	var err error
 	for attempt := 0; ; attempt++ {
-		var ok bool
-		var path string
-		ok, _, _, path, err = downloadMedia(p.client, p.store, job.id, job.chatJID)
-		if ok && err == nil {
-			tracef("Audio downloaded: %s -> %s", job.id, path)
-			p.setStatus(job.id, job.chatJID, tsDownloaded)
-			select {
-			case p.transcripts <- job:
-			default:
-				logger.Warnf("Transcription queue full, deferring %s to next sweep", job.id)
-			}
+		var mf MediaFile
+		mf, err = p.fetcher.Fetch(context.Background(), job.id, job.chatJID, false)
+		if err == nil {
+			tracef("Audio downloaded: %s -> %s", job.id, mf.Path)
+			p.downloaded(job)
 			return
+		}
+		if errors.Is(err, errMediaGone) || errors.Is(err, errNotMedia) || errors.Is(err, errMessageNotFound) {
+			break // retrying won't help
 		}
 		if attempt >= len(downloadRetryDelays) {
 			break
@@ -307,186 +279,31 @@ func (p *AudioPipeline) download(job audioJob) {
 
 	// 403/404/410 mean the CDN blob itself is gone; whatsmeow deliberately
 	// doesn't retry those over HTTP (it already tried every host). The one
-	// real recovery path left is asking the sender's phone to re-upload via
-	// the media-retry receipt protocol.
-	if isPermanentMediaDownloadError(err) && p.client != nil {
-		if p.requestMediaRetry(job) {
-			return
-		}
+	// real recovery path left is asking the phone to re-upload it, which can
+	// take up to mediaRetryTimeout, so it runs off the download worker.
+	if isPermanentMediaDownloadError(err) {
+		p.setStatus(job.id, job.chatJID, tsRetrying)
+		go func() {
+			if _, err := p.fetcher.Fetch(context.Background(), job.id, job.chatJID, true); err != nil {
+				logger.Warnf("Voice note %s unrecoverable: %v", job.id, err)
+				p.setStatus(job.id, job.chatJID, tsNoMedia)
+				return
+			}
+			p.downloaded(job)
+		}()
+		return
 	}
 	p.setStatus(job.id, job.chatJID, tsNoMedia)
 }
 
-func isPermanentMediaDownloadError(err error) bool {
-	return errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403) ||
-		errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) ||
-		errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410)
-}
-
-// requestMediaRetry asks the sender's phone to re-upload a message's media.
-// Returns true if the request was sent and the row is now parked in
-// tsRetrying awaiting the async *events.MediaRetry response (handled by
-// HandleMediaRetryEvent), false if it couldn't even be sent.
-func (p *AudioPipeline) requestMediaRetry(job audioJob) bool {
-	mediaType, filename, _, mediaKey, fileSHA256, fileEncSHA256, _, err := p.store.GetMediaInfo(job.id, job.chatJID)
-	if err != nil || len(mediaKey) == 0 {
-		logger.Warnf("Media retry skipped for %s: no media key on file: %v", job.id, err)
-		return false
-	}
-
-	var sender, chatJIDStr string
-	var isFromMe bool
-	if err := p.store.db.QueryRow(
-		`SELECT sender, is_from_me, chat_jid FROM messages WHERE id = ? AND chat_jid = ?`,
-		job.id, job.chatJID,
-	).Scan(&sender, &isFromMe, &chatJIDStr); err != nil {
-		logger.Warnf("Media retry skipped for %s: %v", job.id, err)
-		return false
-	}
-
-	chatJID, err := types.ParseJID(chatJIDStr)
-	if err != nil {
-		logger.Warnf("Media retry skipped for %s: bad chat JID %s: %v", job.id, chatJIDStr, err)
-		return false
-	}
-	isGroup := strings.HasSuffix(chatJIDStr, "@g.us")
-	var senderJID types.JID
-	if isGroup {
-		// Senders are stored bare (see events.go); this account's contacts are
-		// all @lid-addressed, so that's the server to reconstruct here too.
-		senderJID, err = types.ParseJID(sender + "@lid")
-		if err != nil {
-			logger.Warnf("Media retry skipped for %s: bad sender %s: %v", job.id, sender, err)
-			return false
-		}
-	}
-
-	info := &types.MessageInfo{
-		MessageSource: types.MessageSource{
-			Chat:     chatJID,
-			Sender:   senderJID,
-			IsFromMe: isFromMe,
-			IsGroup:  isGroup,
-		},
-		ID: types.MessageID(job.id),
-	}
-
-	if err := p.client.SendMediaRetryReceipt(context.Background(), info, mediaKey); err != nil {
-		logger.Warnf("Failed to send media retry receipt for %s: %v", job.id, err)
-		return false
-	}
-
-	state := &mediaRetryState{
-		chatJID:       job.chatJID,
-		mediaType:     mediaType,
-		filename:      filename,
-		mediaKey:      mediaKey,
-		fileSHA256:    fileSHA256,
-		fileEncSHA256: fileEncSHA256,
-	}
-	p.retryMu.Lock()
-	p.pendingRetry[job.id] = state
-	state.timer = time.AfterFunc(mediaRetryTimeout, func() { p.expireMediaRetry(job) })
-	p.retryMu.Unlock()
-
-	logger.Infof("Requested media re-upload from sender's phone for %s, awaiting response", job.id)
-	p.setStatus(job.id, job.chatJID, tsRetrying)
-	return true
-}
-
-// expireMediaRetry fires when the sender's phone never answers a media-retry
-// request in time (offline, uninstalled, etc.) — the row is terminal either way.
-func (p *AudioPipeline) expireMediaRetry(job audioJob) {
-	p.retryMu.Lock()
-	_, ok := p.pendingRetry[job.id]
-	delete(p.pendingRetry, job.id)
-	p.retryMu.Unlock()
-	if !ok {
-		return
-	}
-	logger.Warnf("Media retry timed out for %s, giving up", job.id)
-	p.setStatus(job.id, job.chatJID, tsNoMedia)
-}
-
-// HandleMediaRetryEvent completes a download once the sender's phone answers
-// a SendMediaRetryReceipt (see requestMediaRetry). Unsolicited or
-// already-resolved events are ignored.
-func (p *AudioPipeline) HandleMediaRetryEvent(evt *events.MediaRetry) {
-	id := string(evt.MessageID)
-	p.retryMu.Lock()
-	state, ok := p.pendingRetry[id]
-	if ok {
-		state.timer.Stop()
-		delete(p.pendingRetry, id)
-	}
-	p.retryMu.Unlock()
-	if !ok {
-		return
-	}
-
-	notif, err := whatsmeow.DecryptMediaRetryNotification(evt, state.mediaKey)
-	if err != nil {
-		logger.Warnf("Media retry for %s came back unusable: %v", id, err)
-		p.setStatus(id, state.chatJID, tsNoMedia)
-		return
-	}
-	if notif.GetResult() != waMmsRetry.MediaRetryNotification_SUCCESS {
-		logger.Warnf("Media retry for %s came back as %s", id, notif.GetResult())
-		p.setStatus(id, state.chatJID, tsNoMedia)
-		return
-	}
-
-	path, err := p.downloadWithDirectPath(id, state, notif.GetDirectPath())
-	if err != nil {
-		logger.Warnf("Re-upload succeeded but download still failed for %s: %v", id, err)
-		p.setStatus(id, state.chatJID, tsNoMedia)
-		return
-	}
-
-	logger.Infof("Recovered media via retry receipt: %s -> %s", id, path)
-	p.setStatus(id, state.chatJID, tsDownloaded)
+// downloaded marks a voice note as on disk and queues its transcription.
+func (p *AudioPipeline) downloaded(job audioJob) {
+	p.setStatus(job.id, job.chatJID, tsDownloaded)
 	select {
-	case p.transcripts <- audioJob{id: id, chatJID: state.chatJID}:
+	case p.transcripts <- job:
 	default:
-		logger.Warnf("Transcription queue full, deferring %s to next sweep", id)
+		logger.Warnf("Transcription queue full, deferring %s to next sweep", job.id)
 	}
-}
-
-// downloadWithDirectPath downloads and decrypts media from a freshly issued
-// DirectPath (from a media-retry response), mirroring downloadMedia's
-// local-file layout so the rest of the pipeline can't tell the difference.
-func (p *AudioPipeline) downloadWithDirectPath(id string, state *mediaRetryState, directPath string) (string, error) {
-	var waMediaType whatsmeow.MediaType
-	switch state.mediaType {
-	case "image":
-		waMediaType = whatsmeow.MediaImage
-	case "video":
-		waMediaType = whatsmeow.MediaVideo
-	case "audio":
-		waMediaType = whatsmeow.MediaAudio
-	case "document":
-		waMediaType = whatsmeow.MediaDocument
-	default:
-		return "", fmt.Errorf("unsupported media type: %s", state.mediaType)
-	}
-
-	data, err := p.client.DownloadMediaWithPath(
-		context.Background(), directPath, state.fileEncSHA256, state.fileSHA256, state.mediaKey, waMediaType, "", false,
-	)
-	if err != nil {
-		return "", fmt.Errorf("failed to download media: %w", err)
-	}
-
-	chatDir := fmt.Sprintf("store/%s", strings.ReplaceAll(state.chatJID, ":", "_"))
-	if err := os.MkdirAll(chatDir, 0755); err != nil {
-		return "", fmt.Errorf("failed to create chat directory: %w", err)
-	}
-	localPath := fmt.Sprintf("%s/%s", chatDir, state.filename)
-	if err := os.WriteFile(localPath, data, 0644); err != nil {
-		return "", fmt.Errorf("failed to save media file: %w", err)
-	}
-	absPath, _ := filepath.Abs(localPath)
-	return absPath, nil
 }
 
 func (p *AudioPipeline) transcribeWorker() {
@@ -566,8 +383,9 @@ func (p *AudioPipeline) transcribe(job audioJob) {
 	}
 }
 
-// localMediaPath returns the on-disk path of a message's media, mirroring the
-// layout used by downloadMedia.
+// localMediaPath returns the on-disk path of a voice note's media: the
+// current layout (mediaFilePath), else the pre-fix one for audio downloaded
+// before the change.
 func (p *AudioPipeline) localMediaPath(id, chatJID string) (string, error) {
 	var filename string
 	if err := p.store.db.QueryRow(
@@ -576,14 +394,17 @@ func (p *AudioPipeline) localMediaPath(id, chatJID string) (string, error) {
 	).Scan(&filename); err != nil {
 		return "", fmt.Errorf("lookup filename: %w", err)
 	}
-	if filename == "" {
-		return "", fmt.Errorf("no filename recorded")
+	path, err := mediaFilePath(chatJID, id, filename)
+	if err != nil {
+		return "", err
 	}
-	path := filepath.Join("store", strings.ReplaceAll(chatJID, ":", "_"), filename)
-	if _, err := os.Stat(path); err != nil {
-		return "", fmt.Errorf("media not on disk: %w", err)
+	if fileReady(path) {
+		return path, nil
 	}
-	return path, nil
+	if legacy := legacyMediaFilePath(chatJID, filename); legacy != "" && fileReady(legacy) {
+		return legacy, nil
+	}
+	return "", fmt.Errorf("media not on disk")
 }
 
 // runWhisper decodes the audio to 16kHz mono PCM and runs whisper.cpp over it.
