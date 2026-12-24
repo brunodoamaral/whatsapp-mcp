@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"runtime/pprof"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -39,6 +40,10 @@ const (
 // if no message event has been observed in messageWatchdogThreshold.
 const messageWatchdogThreshold = 3 * time.Hour
 const messageWatchdogCheckInterval = 10 * time.Minute
+
+// historyContactsWait bounds how long a history sync waits for the first
+// contact sync before it is stored with whatever names are known.
+const historyContactsWait = 3 * time.Minute
 
 // lastMessageAt holds the UnixNano time of the last events.Message observed,
 // updated from the whatsmeow event handler and read by runMessageWatchdog.
@@ -97,6 +102,7 @@ func main() {
 	backfillDays := flag.Int("transcribe-since-days", 0, "limit --transcribe-backfill to messages from the last N days (0 = all)")
 	skipIndex := flag.Bool("skip-index", false, "with --transcribe-backfill: write transcripts to SQLite only, leaving the bleve index untouched so the bridge can keep running (requires a later --reindex all)")
 	migrateBroadcast := flag.Bool("migrate-broadcast-chats", false, "move messages stored under broadcast-list chats into the sender's DM chat, fix raw-number chat names, then exit (run with the service stopped)")
+	refillNames := flag.Bool("refill-sender-names", false, "give stored messages and DM chats a contact name where they only have a raw id, then exit (run with the service stopped, then --reindex all)")
 	port := flag.Int("port", 8080, "port for the REST/WebSocket API; give each account's instance its own")
 	pairPhone := flag.String("pair-phone", "", "when logging in, request an 8-digit pairing code for this phone number (international format, digits only, e.g. 15551234567) instead of showing a QR code")
 	flag.Parse()
@@ -128,6 +134,21 @@ func main() {
 		}
 		if err := RunMigrateBroadcastChats(messageStore); err != nil {
 			logger.Errorf("Broadcast-chat migration failed: %v", err)
+			messageStore.Close()
+			os.Exit(1)
+		}
+		messageStore.Close()
+		os.Exit(0)
+	}
+
+	if *refillNames {
+		messageStore, err := NewMessageStoreDBOnly()
+		if err != nil {
+			logger.Errorf("Failed to initialise message store: %v", err)
+			os.Exit(1)
+		}
+		if err := RunRefillSenderNames(messageStore); err != nil {
+			logger.Errorf("Sender-name refill failed: %v", err)
 			messageStore.Close()
 			os.Exit(1)
 		}
@@ -220,7 +241,7 @@ func main() {
 		return
 	}
 
-	container, err := sqlstore.New(context.Background(), "sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
+	container, err := sqlstore.New(context.Background(), "sqlite3", "file:store/whatsapp.db?_foreign_keys=on&_busy_timeout=5000", dbLog)
 	if err != nil {
 		logger.Errorf("Failed to connect to database: %v", err)
 		return
@@ -244,9 +265,17 @@ func main() {
 	if client == nil {
 		logger.Errorf("Failed to create WhatsApp client")
 		return
-	} else {
-		client.ManualHistorySyncDownload = true // Ensure we get all contacts before messages
 	}
+
+	// History sync must wait for the first contact sync so chat and sender
+	// names resolve, but it must not be dropped. ManualHistorySyncDownload
+	// used to do the waiting: in manual mode whatsmeow discards the
+	// notification and still acks it, so the phone never resends it, and a
+	// fresh pairing lost most of its history. Instead the handler blocks on
+	// contactsReady, which only stalls whatsmeow's own history goroutine.
+	contactsReady := make(chan struct{})
+	var contactsReadyOnce sync.Once
+	markContactsReady := func() { contactsReadyOnce.Do(func() { close(contactsReady) }) }
 
 	// Initialize message store
 	messageStore, err := NewMessageStore()
@@ -324,7 +353,11 @@ func main() {
 			})
 
 		case *events.HistorySync:
-			// Process history sync events
+			select {
+			case <-contactsReady:
+			case <-time.After(historyContactsWait):
+				logger.Warnf("History sync: contacts not synced after %s, storing anyway", historyContactsWait)
+			}
 			handleHistorySync(client, messageStore, v, logger)
 
 		case *events.Connected:
@@ -341,6 +374,9 @@ func main() {
 				logger.Warnf("Failed to send available presence: %v", err)
 			}
 
+			// Release any waiting history sync even if a step below fails.
+			defer markContactsReady()
+
 			// STEP 1: Fetch contacts from critical_unblock_low app state
 			logger.Infof("Step 1: Syncing contacts...")
 			err := client.FetchAppState(context.Background(), appstate.WAPatchCriticalUnblockLow, true, false)
@@ -352,7 +388,7 @@ func main() {
 			allContacts, err := client.Store.Contacts.GetAllContacts(context.Background())
 			logger.Infof("Total contacts in store1: %d, error: %v", len(allContacts), err)
 
-			client.ManualHistorySyncDownload = false // Now we can allow history sync to process messages
+			markContactsReady() // history sync can now resolve names
 
 			// STEP 2: Fetch other critical app states
 			logger.Infof("Step 2: Syncing critical block...")

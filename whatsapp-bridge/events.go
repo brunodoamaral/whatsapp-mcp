@@ -366,16 +366,11 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 						logger.Warnf("Failed to parse JID: %v", err)
 						continue
 					}
-					contact, err := client.Store.Contacts.GetContact(context.Background(), jid)
-					if err == nil && contact.FullName != "" {
-						senderFullName = contact.FullName
-					} else if contact.PushName != "" {
-						senderFullName = contact.PushName
-					} else if sender != "" {
-						// Fallback to sender
-						senderFullName = sender
-					} else {
-						// Last fallback to JID
+					// Same chain as live messages: a @lid participant is
+					// resolved to its phone-number contact, where the
+					// address-book name lives.
+					senderFullName = contactDisplayName(client, jid)
+					if senderFullName == "" {
 						senderFullName = *msg.Message.Key.Participant
 					}
 				} else if isFromMe {
