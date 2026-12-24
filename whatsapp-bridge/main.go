@@ -97,6 +97,7 @@ func main() {
 	backfillDays := flag.Int("transcribe-since-days", 0, "limit --transcribe-backfill to messages from the last N days (0 = all)")
 	skipIndex := flag.Bool("skip-index", false, "with --transcribe-backfill: write transcripts to SQLite only, leaving the bleve index untouched so the bridge can keep running (requires a later --reindex all)")
 	migrateBroadcast := flag.Bool("migrate-broadcast-chats", false, "move messages stored under broadcast-list chats into the sender's DM chat, fix raw-number chat names, then exit (run with the service stopped)")
+	port := flag.Int("port", 8080, "port for the REST/WebSocket API; give each account's instance its own")
 	pairPhone := flag.String("pair-phone", "", "when logging in, request an 8-digit pairing code for this phone number (international format, digits only, e.g. 15551234567) instead of showing a QR code")
 	flag.Parse()
 
@@ -498,7 +499,7 @@ func main() {
 	startPprofServer()
 
 	// Start REST API server
-	startRESTServer(client, messageStore, mediaFetcher, broadcaster, registry, 8080)
+	startRESTServer(client, messageStore, mediaFetcher, broadcaster, registry, *port)
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
