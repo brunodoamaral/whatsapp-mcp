@@ -589,6 +589,18 @@ neither. History sync skips unknowns, since it only runs at pairing.
 image or a product card keeps its `reply_to_id`. The old code only checked
 extended text.
 
+## Indexing query and "database is locked" (2026-12-24)
+
+After an internet outage the main bridge caught up at 20-30 s per message and
+lost 10 of them ("failed to save identity: database is locked"). The query that
+reads a context group for indexing joined `wdb.whatsmeow_contacts` through a
+plain CTE. SQLite inlined it and scanned all ~3k contacts for each of the
+chat's ~18k messages, holding a read lock on `whatsapp.db` (rollback journal)
+well past whatsmeow's 5 s busy timeout. `contact_names AS MATERIALIZED`
+(`namesCTE` in `search.go`) brings it to ~0.5 s, most of it the `sender_names`
+scan of `messages`. `TestNamesQueryReadsContactsOnce` checks the plan. Any
+query that touches `wdb` blocks key writes while it runs, so keep them short.
+
 ## Not done, on purpose
 
 Row-level or query-level auth/audit beyond "not intended to be reachable

@@ -25,6 +25,30 @@ import (
 	_ "github.com/blevesearch/bleve/v2/analysis/token/unicodenorm"
 )
 
+// namesCTE and namesJoin resolve the display name of messages m's sender: the
+// contact name, else the best name stored with their messages.
+//
+// MATERIALIZED on contact_names is needed. Without it SQLite inlines the CTE
+// and scans every contact for every message of the chat (before the LIMIT),
+// which took 30 s on an 18k-message chat. That also keeps a read lock on
+// whatsapp.db, so whatsmeow can't save its keys ("database is locked") and
+// loses messages. Materialized, it is read once and joined through an index.
+const (
+	namesCTE = `WITH contact_names AS MATERIALIZED (
+		SELECT their_jid,
+		       COALESCE(NULLIF(full_name,''), NULLIF(first_name,''), NULLIF(push_name,'')) AS display_name
+		FROM wdb.whatsmeow_contacts
+	),
+	sender_names AS (
+		SELECT sender, full_name AS display_name
+		FROM messages
+		WHERE full_name != '' AND full_name != sender
+		GROUP BY sender
+	)`
+	namesJoin = `LEFT JOIN contact_names cn ON cn.their_jid = CASE WHEN m.sender LIKE '%@%' THEN m.sender ELSE m.sender||'@s.whatsapp.net' END
+	LEFT JOIN sender_names sn ON sn.sender = m.sender`
+)
+
 // MessageDocument represents a context group document for bleve indexing.
 // One document is created per group of contextNumMessages messages.
 // ChatJID and group number are encoded in the bleve doc key (chatJID:group).
@@ -539,24 +563,13 @@ func indexMessage(index bleve.Index, embedder *Embedder, db *sql.DB, id, chatJID
 		// CTEs materialise contact names and best stored sender names once,
 		// then the main query joins them — avoiding per-row correlated subqueries.
 		groupRows, err := db.Query(`
-			WITH contact_names AS (
-			    SELECT their_jid,
-			           COALESCE(NULLIF(full_name,''), NULLIF(first_name,''), NULLIF(push_name,'')) AS display_name
-			    FROM wdb.whatsmeow_contacts
-			),
-			sender_names AS (
-			    SELECT sender, full_name AS display_name
-			    FROM messages
-			    WHERE full_name != '' AND full_name != sender
-			    GROUP BY sender
-			)
+			`+namesCTE+`
 			SELECT m.sender,
 			       COALESCE(cn.display_name, sn.display_name, m.full_name, ''),
 			       COALESCE(m.content, ''), m.timestamp, COALESCE(r.content, '')
 			FROM messages m
 			LEFT JOIN messages r ON m.reply_to_id = r.id AND r.chat_jid = m.chat_jid
-			LEFT JOIN contact_names cn ON cn.their_jid = CASE WHEN m.sender LIKE '%@%' THEN m.sender ELSE m.sender||'@s.whatsapp.net' END
-			LEFT JOIN sender_names sn ON sn.sender = m.sender
+			`+namesJoin+`
 			WHERE m.chat_jid = ? AND (m.content != '' OR m.media_type != '')
 			ORDER BY m.timestamp, m.id LIMIT ? OFFSET ?`,
 			chatJID, groupSize, groupStart,
@@ -646,24 +659,13 @@ func groupIndexForMessage(db *sql.DB, chatJID, id string) (int, error) {
 // after it was first indexed (voice-note transcription).
 func rebuildGroupDoc(store *MessageStore, chatJID string, group int) error {
 	rows, err := store.db.Query(`
-		WITH contact_names AS (
-		    SELECT their_jid,
-		           COALESCE(NULLIF(full_name,''), NULLIF(first_name,''), NULLIF(push_name,'')) AS display_name
-		    FROM wdb.whatsmeow_contacts
-		),
-		sender_names AS (
-		    SELECT sender, full_name AS display_name
-		    FROM messages
-		    WHERE full_name != '' AND full_name != sender
-		    GROUP BY sender
-		)
+		`+namesCTE+`
 		SELECT m.sender,
 		       COALESCE(cn.display_name, sn.display_name, m.full_name, ''),
 		       COALESCE(m.content, ''), m.timestamp, COALESCE(r.content, '')
 		FROM messages m
 		LEFT JOIN messages r ON m.reply_to_id = r.id AND r.chat_jid = m.chat_jid
-		LEFT JOIN contact_names cn ON cn.their_jid = CASE WHEN m.sender LIKE '%@%' THEN m.sender ELSE m.sender||'@s.whatsapp.net' END
-		LEFT JOIN sender_names sn ON sn.sender = m.sender
+		`+namesJoin+`
 		WHERE m.chat_jid = ? AND (m.content != '' OR m.media_type != '')
 		ORDER BY m.timestamp, m.id LIMIT ? OFFSET ?`,
 		chatJID, contextNumMessages, group*contextNumMessages,
@@ -913,24 +915,13 @@ func reIndexAllMessages(store *MessageStore, maxRows int, chatFilter string) err
 		// CTEs materialise contact names and best stored sender names once,
 		// then the main query joins them — avoiding per-row correlated subqueries.
 		msgRows, err := store.db.Query(`
-				WITH contact_names AS (
-				    SELECT their_jid,
-				           COALESCE(NULLIF(full_name,''), NULLIF(first_name,''), NULLIF(push_name,'')) AS display_name
-				    FROM wdb.whatsmeow_contacts
-				),
-				sender_names AS (
-				    SELECT sender, full_name AS display_name
-				    FROM messages
-				    WHERE full_name != '' AND full_name != sender
-				    GROUP BY sender
-				)
+				`+namesCTE+`
 				SELECT m.id, m.sender,
 				       COALESCE(cn.display_name, sn.display_name, m.full_name),
 				       m.content, m.timestamp, m.is_from_me, m.media_type, m.filename, r.content
 				FROM messages m
 				LEFT JOIN messages r ON m.reply_to_id = r.id AND r.chat_jid = m.chat_jid
-				LEFT JOIN contact_names cn ON cn.their_jid = CASE WHEN m.sender LIKE '%@%' THEN m.sender ELSE m.sender||'@s.whatsapp.net' END
-				LEFT JOIN sender_names sn ON sn.sender = m.sender
+				`+namesJoin+`
 				WHERE m.chat_jid = ? AND (m.content != '' OR m.media_type != '')
 				ORDER BY m.timestamp, m.id
 			`, jid)
