@@ -72,7 +72,7 @@ Downloads the media like `/api/download` (cache, then CDN, then a re-upload requ
 | Status | Meaning |
 |---|---|
 | 400 | `chat_jid` or `message_id` missing |
-| 404 | Unknown message, or not a downloadable media message (stickers, links, …) |
+| 404 | Unknown message, or not a downloadable media message (links, locations, …) |
 | 410 | Gone: expired on WhatsApp's servers and the phone could not re-upload it |
 | 504 | The phone did not answer the re-upload request in time (offline); retry later |
 | 502 | Other download failure |
@@ -197,6 +197,29 @@ Response:
 ```
 
 `media_type`, `filename`, and `reply_to_id` are omitted when empty.
+
+### Message content and `kind`
+
+`content` is the message's text. For an image, video or document that is its caption. `media_type` is one of `image`, `video`, `audio`, `document` or `sticker`.
+
+Business and structured messages are rendered as readable text in `content` and carry `kind`. `kind` is omitted for plain text and ordinary media.
+
+| `kind` | What it is | `content` | Media |
+|---|---|---|---|
+| `product` | Catalog item card | `[Produto] <title>`, `Preço: <CUR> <amount>` (sale price first when there is one), description, body, footer, URL | Product image (`image`) |
+| `interactive` | Interactive message, including carousels and native-flow buttons | Header, body, footer, `[Botões: a \| b (url)]`, one `— n —` block per carousel card | Header image, video or document |
+| `template` | Template message | Title, text, footer, buttons | Header image, video or document |
+| `buttons` | Buttons message | Header, text, footer, buttons | Header image, video or document |
+| `list` | List message | Title, description, `• row — description` lines; product lists show only section names and item counts, because the message carries no names or prices | none |
+| `order` | Order | `[Pedido] <title>`, item count, total | none |
+| `reply` | A tapped button or chosen list row | The chosen text | none |
+| `location` | Location or live location | `[Localização] <name address>`, `lat,lon`, URL | none |
+| `contact` | Contact card(s) | `[Contato] <name>: <phones>` | none |
+| `poll` | Poll | `[Enquete] <question>`, `• option` lines | none |
+| `event` | Event | `[Evento] <name>`, time, description, location | none |
+| `group_invite` | Group invite | `[Convite de grupo] <name>`, caption | none |
+
+When a message has media, `GET /api/media` serves it, product images included. The full message, minus media keys, thumbnails and hashes, is kept in `messages.raw_json` and can be read through `/api/query`. A message of a type the bridge can't render yet is not stored in `messages` and is not pushed. It goes to the `unhandled_messages` table with its `kind` (`unknown:<proto field>`) and `raw_json`.
 
 ---
 
@@ -412,7 +435,7 @@ A voice note, pushed once its transcript is ready:
 }
 ```
 
-`media_type`, `filename`, and `reply_to_id` are omitted when empty.
+`media_type`, `filename`, `reply_to_id` and `kind` are omitted when empty.
 
 **Voice notes are delayed until transcribed.** An uncaptioned voice note (`media_type: "audio"`) is not pushed when it arrives. The bridge holds it until its transcription finishes, then pushes it **once**, with the transcript already in `content`. It does not send an empty message first and fill it in later. The hold lasts at most **4 minutes**. After that the message is pushed with whatever it has, and a transcript that finishes later does not trigger a second push (it is still written to the database and search index). Everything else is pushed immediately, as are all messages when transcription is disabled. This applies to your own outbound voice notes (`is_from_me: true`, sent from another device) too.
 

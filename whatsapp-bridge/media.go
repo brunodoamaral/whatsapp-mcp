@@ -59,6 +59,7 @@ var waMediaTypes = map[string]whatsmeow.MediaType{
 	"video":    whatsmeow.MediaVideo,
 	"audio":    whatsmeow.MediaAudio,
 	"document": whatsmeow.MediaDocument,
+	"sticker":  whatsmeow.MediaImage,
 }
 
 // safePathComponent reduces s to one path element with no separators, control

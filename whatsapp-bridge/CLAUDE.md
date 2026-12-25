@@ -538,6 +538,57 @@ cuDNN in a conda env's `site-packages/nvidia/cudnn/lib`. The GPU ORT is in
 every chat with rows newer than the snapshot, and swaps the directory. The
 previous index is kept as `store/messages.bleve.pre-import`.
 
+## Business and structured messages (`extract.go`)
+
+**Why.** On 2026-12-14 a hotel's business account sent a catalog card ("DIA DE
+SPA": image, title, prices, long description, a "Ver" button). The bridge
+dropped it without logging anything. The old extractors only knew text and
+image/video/audio/document, and anything else came back empty and was
+skipped. While checking, a bigger gap showed up: **captions had never been
+stored**. Since 2026-11-01, 0 of ~1700 images, videos and documents had any
+`content`.
+
+**One extractor, one function per type.** `extractMessage` unwraps the
+containers (ephemeral, view-once, document-with-caption, …) and then tries an
+ordered slice of `extractor` funcs. Each returns the message as readable text
+for `content` and at most one `mediaRef`. Supporting a new type means adding
+one func. Structured types render with a short Portuguese tag (`[Produto]`,
+`[Localização]`, `[Botões: …]`) so search hits and WhatsDoing's prompts can
+tell what the message was. Product prices come from `PriceAmount1000` with
+the currency code. Product, header and template images go into the ordinary
+media columns, so `MediaFetcher` serves them unchanged. History sync and live
+messages both go through it. Live messages are already unwrapped by whatsmeow,
+and unwrapping twice is harmless.
+
+**`kind` and `raw_json` are only set for the rich types.** For text and
+ordinary media they stay NULL, because `media_type` already says what those
+are and 659k rows of JSON would be waste. `raw_json` is there so a renderer
+can be fixed against what actually arrived. A known gap is that a product
+snapshot's `Description` may come truncated or empty, because the app fetches
+the full item from the catalog, and whatsmeow has no call for that.
+
+**`raw_json` has every bytes field stripped** (`clearBytes`, on a clone),
+not just `mediaKey`. `media_key` is the one column `/api/query`'s authorizer
+hides, because it decrypts the file on the CDN. A JSON copy of it would undo
+that, and stripping all bytes also covers key fields a future proto adds.
+`TestRichJSONHasNoBytes` guards it.
+
+**Unknown types go to `unhandled_messages`, not `messages`.** The first plan
+was to store them as empty rows in `messages`. But the WS catch-up queries
+and `/api/query` callers (todo-bruno's "last message" aggregates) read
+`messages` without a `content != '' OR media_type != ''` filter, so empty rows
+would leak into all of them. A separate table, readable through `/api/query`,
+keeps `kind = unknown:<proto field>` and `raw_json`. `Unhandled message type …`
+in the log says which type to add next. A known type that renders to nothing
+counts as unknown too (e.g. `unknown:interactive`). Reactions, protocol
+messages, key distribution and other metadata are in `ignoredFields` and are
+neither. History sync skips unknowns, since it only runs at pairing.
+
+**Reply IDs come from any sub-message.** `quotedMessageID` looks for a
+`contextInfo` field on every populated top-level field, so a reply sent as an
+image or a product card keeps its `reply_to_id`. The old code only checked
+extended text.
+
 ## Not done, on purpose
 
 Row-level or query-level auth/audit beyond "not intended to be reachable

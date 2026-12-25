@@ -41,10 +41,13 @@ var queryMainAllowedTables = map[string]bool{
 	"chats":            true,
 	"messages":         true,
 	"client_last_seen": true,
-	"sqlite_master":    true,
-	"sqlite_schema":    true,
-	"json_each":        true,
-	"json_tree":        true,
+	// raw_json there (and in messages) has every bytes field, media keys
+	// included, stripped before it is stored (extract.go's richJSON).
+	"unhandled_messages": true,
+	"sqlite_master":      true,
+	"sqlite_schema":      true,
+	"json_each":          true,
+	"json_tree":          true,
 }
 
 var queryWdbAllowedTables = map[string]bool{

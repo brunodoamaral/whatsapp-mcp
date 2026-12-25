@@ -50,19 +50,29 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		logger.Warnf("Failed to store chat: %v", errChat)
 	}
 
-	// Extract text content
-	content := extractTextContent(msg.Message)
-
-	// Extract media info
-	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg.Message)
-
-	// Skip if there's no content and no media
-	if content == "" && mediaType == "" {
+	ex := extractMessage(msg.Message)
+	if !ex.stored() {
+		// Nothing a messages row could show. A type no extractor knows is
+		// kept aside (with its raw proto) and logged, so it can be added.
+		if ex.Kind != "" {
+			logger.Infof("Unhandled message type %s id=%s chat=%s", ex.Kind, msg.Info.ID, chatJID)
+			if err := messageStore.StoreUnhandled(msg.Info.ID, chatJID, sender, msg.Info.Timestamp,
+				msg.Info.IsFromMe, ex.Kind, richJSON(msg.Message)); err != nil {
+				logger.Warnf("Failed to store unhandled message %s: %v", msg.Info.ID, err)
+			}
+		}
 		return nil
+	}
+	content := ex.Content
+	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := ex.Media.columns()
+	kind := ex.storedKind()
+	var rawJSON string
+	if ex.Rich {
+		rawJSON = richJSON(msg.Message)
 	}
 
 	// Extract reply-to message ID if this is a reply
-	replyToID := extractReplyToID(msg.Message)
+	replyToID := quotedMessageID(msg.Message)
 
 	// Store message in database with contact's full name for indexing
 	err := messageStore.StoreMessage(
@@ -81,6 +91,8 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		fileEncSHA256,
 		fileLength,
 		replyToID,
+		kind,
+		rawJSON,
 	)
 
 	if err != nil {
@@ -128,6 +140,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 			MediaType: mediaType,
 			Filename:  filename,
 			ReplyToID: replyToID,
+			Kind:      kind,
 
 			TranscriptStatus: transcriptStatus,
 		},
@@ -298,32 +311,20 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					continue
 				}
 
-				// Extract text content
-				var content string
-				if msg.Message.Message != nil {
-					if conv := msg.Message.Message.GetConversation(); conv != "" {
-						content = conv
-					} else if ext := msg.Message.Message.GetExtendedTextMessage(); ext != nil {
-						content = ext.GetText()
-					}
-				}
-
-				// Extract media info
-				var mediaType, filename, url string
-				var mediaKey, fileSHA256, fileEncSHA256 []byte
-				var fileLength uint64
-
-				if msg.Message.Message != nil {
-					mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength = extractMediaInfo(msg.Message.Message)
-				}
-
-				// Log the message content for debugging
-				tracef("Message content: %v, Media Type: %v", content, mediaType)
-
-				// Skip messages with no content and no media
-				if content == "" && mediaType == "" {
+				// History sync only runs at pairing, so a type no extractor
+				// knows is skipped here rather than kept in unhandled_messages.
+				ex := extractMessage(msg.Message.Message)
+				if !ex.stored() {
 					continue
 				}
+				content := ex.Content
+				mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := ex.Media.columns()
+				histKind := ex.storedKind()
+				var histRawJSON string
+				if ex.Rich {
+					histRawJSON = richJSON(msg.Message.Message)
+				}
+				tracef("Message content: %v, Media Type: %v", content, mediaType)
 
 				// Determine sender
 				var sender string
@@ -379,10 +380,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					senderFullName = sender
 				}
 
-				histReplyToID := ""
-				if msg.Message.Message != nil {
-					histReplyToID = extractReplyToID(msg.Message.Message)
-				}
+				histReplyToID := quotedMessageID(msg.Message.Message)
 
 				err = messageStore.StoreMessage(
 					msgID,
@@ -400,6 +398,8 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					fileEncSHA256,
 					fileLength,
 					histReplyToID,
+					histKind,
+					histRawJSON,
 				)
 				if err != nil {
 					logger.Warnf("Failed to store history message: %v", err)

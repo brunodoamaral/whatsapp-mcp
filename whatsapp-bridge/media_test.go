@@ -88,7 +88,7 @@ func mediaTestDB(t *testing.T) *sql.DB {
 		file_enc_sha256 BLOB, file_length INTEGER);
 		INSERT INTO messages VALUES ('m1', '120363@g.us', '111', 0, 'document', '../../evil.pdf', '', x'01', x'02', x'03', 10);
 		INSERT INTO messages VALUES ('t1', '120363@g.us', '111', 0, '', NULL, NULL, NULL, NULL, NULL, NULL);
-		INSERT INTO messages VALUES ('s1', '120363@g.us', '111', 0, 'sticker', 'x.webp', '', x'01', x'02', x'03', 10);`)
+		INSERT INTO messages VALUES ('s1', '120363@g.us', '111', 0, 'hologram', 'x.holo', '', x'01', x'02', x'03', 10);`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +121,7 @@ func TestFetchServesCachedFileAndClassifiesErrors(t *testing.T) {
 		t.Errorf("text message: %v", err)
 	}
 	if _, err := f.Fetch(ctx, "s1", "120363@g.us", true); !errors.Is(err, errNotMedia) {
-		t.Errorf("sticker: %v", err)
+		t.Errorf("unsupported media type: %v", err)
 	}
 }
 

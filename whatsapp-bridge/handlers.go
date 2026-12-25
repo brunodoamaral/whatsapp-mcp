@@ -34,6 +34,10 @@ type MessageWithID struct {
 	MediaType string    `json:"media_type,omitempty"`
 	Filename  string    `json:"filename,omitempty"`
 	ReplyToID string    `json:"reply_to_id,omitempty"`
+	// Kind is set for business and structured types (product, interactive,
+	// template, buttons, list, order, reply, location, contact, poll, event,
+	// group_invite; see extract.go) and empty for text and ordinary media.
+	Kind string `json:"kind,omitempty"`
 	// TranscriptStatus is the voice-note pipeline state (transcribe.go's ts*
 	// constants); empty for anything that isn't an uncaptioned voice note.
 	TranscriptStatus string `json:"transcript_status,omitempty"`

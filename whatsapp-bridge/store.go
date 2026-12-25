@@ -116,6 +116,27 @@ func newMessageStore(withIndex bool) (*MessageStore, error) {
 	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_transcript_status
 		ON messages(transcript_status) WHERE transcript_status IS NOT NULL`)
 
+	// Migration: business and structured message types (extract.go). kind is
+	// NULL for plain text and ordinary media; raw_json keeps the sanitized
+	// proto of those richer types so a renderer can be fixed against what
+	// actually arrived.
+	_, _ = db.Exec(`ALTER TABLE messages ADD COLUMN kind TEXT`)
+	_, _ = db.Exec(`ALTER TABLE messages ADD COLUMN raw_json TEXT`)
+
+	// Messages no extractor understands are kept here rather than as empty
+	// rows in messages, which every consumer (catch-up, /api/query callers)
+	// would otherwise have to filter out.
+	_, _ = db.Exec(`CREATE TABLE IF NOT EXISTS unhandled_messages (
+		id TEXT,
+		chat_jid TEXT,
+		sender TEXT,
+		timestamp TIMESTAMP,
+		is_from_me BOOLEAN,
+		kind TEXT,
+		raw_json TEXT,
+		PRIMARY KEY (id, chat_jid)
+	)`)
+
 	if !withIndex {
 		return &MessageStore{db: db}, nil
 	}
@@ -188,7 +209,8 @@ func nullableString(s string) interface{} {
 
 // Store a message in the database
 func (store *MessageStore) StoreMessage(id, chatJID, sender, fullName string, content string, timestamp time.Time, isFromMe bool,
-	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64, replyToID string) error {
+	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64, replyToID string,
+	kind, rawJSON string) error {
 	// Only store if there's actual content or media
 	if content == "" && mediaType == "" {
 		return nil
@@ -201,17 +223,19 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, fullName string, co
 	// (audio, no caption) enters the pipeline as 'pending'.
 	_, err := store.db.Exec(
 		`INSERT OR REPLACE INTO messages
-		(id, chat_jid, sender, full_name, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length, reply_to_id, transcript_status)
+		(id, chat_jid, sender, full_name, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length, reply_to_id, transcript_status, kind, raw_json)
 		VALUES (?, ?, ?, ?,
 			COALESCE(NULLIF(?, ''), (SELECT content FROM messages WHERE id = ? AND chat_jid = ?)),
 			?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
 			COALESCE((SELECT transcript_status FROM messages WHERE id = ? AND chat_jid = ?),
-			         CASE WHEN ? = 'audio' AND ? = '' THEN 'pending' END))`,
+			         CASE WHEN ? = 'audio' AND ? = '' THEN 'pending' END),
+			?, ?)`,
 		id, chatJID, sender, fullName,
 		content, id, chatJID,
 		timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, nullableString(replyToID),
 		id, chatJID,
 		mediaType, content,
+		nullableString(kind), nullableString(rawJSON),
 	)
 	if err != nil {
 		return err
@@ -221,6 +245,16 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, fullName string, co
 	indexMessage(store.index, store.embedder, store.db, id, chatJID, sender, fullName, content, timestamp, isFromMe, mediaType, filename)
 
 	return nil
+}
+
+// StoreUnhandled keeps a message no extractor could render (extract.go), so
+// support for its type can be added, and checked, against real examples.
+func (store *MessageStore) StoreUnhandled(id, chatJID, sender string, timestamp time.Time, isFromMe bool, kind, rawJSON string) error {
+	_, err := store.db.Exec(
+		`INSERT OR REPLACE INTO unhandled_messages (id, chat_jid, sender, timestamp, is_from_me, kind, raw_json)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		id, chatJID, sender, timestamp, isFromMe, kind, rawJSON)
+	return err
 }
 
 // Get a single message by ID
@@ -372,7 +406,7 @@ type MessageFilter struct {
 // GetMessagesFiltered returns messages for a chat with optional date range and
 // pagination. Results are ordered newest-first.
 func (store *MessageStore) GetMessagesFiltered(chatJID string, f MessageFilter) ([]MessageWithID, error) {
-	query := "SELECT id, sender, COALESCE(full_name, ''), COALESCE(content, ''), timestamp, is_from_me, media_type, filename, reply_to_id FROM messages WHERE chat_jid = ?"
+	query := "SELECT id, sender, COALESCE(full_name, ''), COALESCE(content, ''), timestamp, is_from_me, media_type, filename, reply_to_id, COALESCE(kind, '') FROM messages WHERE chat_jid = ?"
 	args := []interface{}{chatJID}
 
 	if f.Start != nil {
@@ -398,7 +432,7 @@ func (store *MessageStore) GetMessagesFiltered(chatJID string, f MessageFilter) 
 		var msg MessageWithID
 		var timestamp time.Time
 		var mediaType, filename, replyToID sql.NullString
-		err := rows.Scan(&msg.ID, &msg.Sender, &msg.FullName, &msg.Content, &timestamp, &msg.IsFromMe, &mediaType, &filename, &replyToID)
+		err := rows.Scan(&msg.ID, &msg.Sender, &msg.FullName, &msg.Content, &timestamp, &msg.IsFromMe, &mediaType, &filename, &replyToID, &msg.Kind)
 		if err != nil {
 			return nil, err
 		}
@@ -437,7 +471,7 @@ func (store *MessageStore) GetAllMessagesSince(since time.Time, chatJIDs []strin
 			query := fmt.Sprintf(`
 				SELECT m.id, m.chat_jid, COALESCE(c.name, m.chat_jid),
 					m.sender, COALESCE(m.full_name, ''), COALESCE(m.content, ''), m.timestamp,
-					m.is_from_me, m.media_type, m.filename, m.reply_to_id, COALESCE(m.transcript_status, '')
+					m.is_from_me, m.media_type, m.filename, m.reply_to_id, COALESCE(m.transcript_status, ''), COALESCE(m.kind, '')
 				FROM messages m
 				LEFT JOIN chats c ON c.jid = m.chat_jid
 				WHERE m.chat_jid IN (%s) AND m.timestamp > ?
@@ -447,7 +481,7 @@ func (store *MessageStore) GetAllMessagesSince(since time.Time, chatJIDs []strin
 			return store.db.Query(`
 				SELECT m.id, m.chat_jid, COALESCE(c.name, m.chat_jid),
 					m.sender, COALESCE(m.full_name, ''), COALESCE(m.content, ''), m.timestamp,
-					m.is_from_me, m.media_type, m.filename, m.reply_to_id, COALESCE(m.transcript_status, '')
+					m.is_from_me, m.media_type, m.filename, m.reply_to_id, COALESCE(m.transcript_status, ''), COALESCE(m.kind, '')
 				FROM messages m
 				LEFT JOIN chats c ON c.jid = m.chat_jid
 				WHERE m.timestamp > ?
@@ -470,7 +504,7 @@ func (store *MessageStore) GetAllMessagesSince(since time.Time, chatJIDs []strin
 		err := rows.Scan(
 			&msg.ID, &bm.ChatJID, &bm.ChatName,
 			&msg.Sender, &msg.FullName, &msg.Content, &ts,
-			&msg.IsFromMe, &mediaType, &filename, &replyToID, &msg.TranscriptStatus,
+			&msg.IsFromMe, &mediaType, &filename, &replyToID, &msg.TranscriptStatus, &msg.Kind,
 		)
 		if err != nil {
 			return nil, err
@@ -503,7 +537,7 @@ func (store *MessageStore) GetMessagesSincePerJID(since map[string]time.Time) ([
 		rows, err := store.db.Query(`
 			SELECT m.id, m.chat_jid, COALESCE(c.name, m.chat_jid),
 				m.sender, COALESCE(m.full_name, ''), COALESCE(m.content, ''), m.timestamp,
-				m.is_from_me, m.media_type, m.filename, m.reply_to_id, COALESCE(m.transcript_status, '')
+				m.is_from_me, m.media_type, m.filename, m.reply_to_id, COALESCE(m.transcript_status, ''), COALESCE(m.kind, '')
 			FROM messages m
 			LEFT JOIN chats c ON c.jid = m.chat_jid
 			WHERE m.chat_jid = ? AND m.timestamp > ?
@@ -521,7 +555,7 @@ func (store *MessageStore) GetMessagesSincePerJID(since map[string]time.Time) ([
 			err := rows.Scan(
 				&msg.ID, &bm.ChatJID, &bm.ChatName,
 				&msg.Sender, &msg.FullName, &msg.Content, &ts,
-				&msg.IsFromMe, &mediaType, &filename, &replyToID, &msg.TranscriptStatus,
+				&msg.IsFromMe, &mediaType, &filename, &replyToID, &msg.TranscriptStatus, &msg.Kind,
 			)
 			if err != nil {
 				rows.Close()
