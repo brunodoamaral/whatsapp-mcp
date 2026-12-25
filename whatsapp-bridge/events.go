@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"reflect"
 	"runtime/debug"
+	"strings"
 	"time"
 
 	"go.mau.fi/whatsmeow"
@@ -222,14 +223,24 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 			}
 		}
 
-		// If we didn't get a name, try group info
+		// Then the name already stored. Renames arrive as events.GroupInfo
+		// (applyGroupRename) and every connect re-syncs all names
+		// (syncGroupNames), so a known group needs no network call here.
 		if name == "" {
-			groupInfo, err := client.GetGroupInfo(context.Background(), jid)
+			name = storedGroupName(messageStore, chatJID)
+		}
+
+		// Only a group seen for the first time is looked up, with a short
+		// timeout: this runs inside whatsmeow's node handler, and on a bad
+		// link the default 75 s request timeout stalled every message.
+		if name == "" {
+			ctx, cancel := context.WithTimeout(context.Background(), groupInfoTimeout)
+			groupInfo, err := client.GetGroupInfo(ctx, jid)
+			cancel()
 			if err == nil && groupInfo.Name != "" {
 				name = groupInfo.Name
 			} else {
-				// Fallback name for groups
-				name = fmt.Sprintf("Group %s", jid.User)
+				name = fallbackGroupName(jid)
 			}
 		}
 
@@ -457,3 +468,60 @@ func requestHistorySync(client *whatsmeow.Client) {
 	}
 }
 
+// groupInfoTimeout bounds the one group lookup left on the message path.
+const groupInfoTimeout = 10 * time.Second
+
+func fallbackGroupName(jid types.JID) string { return fmt.Sprintf("Group %s", jid.User) }
+
+// storedGroupName returns the group's stored name, or "" when it has none
+// or only the fallback placeholder.
+func storedGroupName(messageStore *MessageStore, chatJID string) string {
+	var name string
+	err := messageStore.db.QueryRow(`SELECT name FROM chats WHERE jid = ?`, chatJID).Scan(&name)
+	if err != nil || name == "" || name == "Group "+strings.TrimSuffix(chatJID, "@g.us") {
+		return ""
+	}
+	return name
+}
+
+// setGroupName renames a group chat that is already stored; it never creates
+// a chats row. Reports whether the name changed.
+func setGroupName(messageStore *MessageStore, chatJID, name string) bool {
+	if name == "" {
+		return false
+	}
+	res, err := messageStore.db.Exec(`UPDATE chats SET name = ? WHERE jid = ? AND name != ?`, name, chatJID, name)
+	if err != nil {
+		logger.Warnf("Failed to rename group %s: %v", chatJID, err)
+		return false
+	}
+	n, _ := res.RowsAffected()
+	return n > 0
+}
+
+// applyGroupRename stores a group's new name from a live events.GroupInfo.
+func applyGroupRename(messageStore *MessageStore, v *events.GroupInfo) {
+	if v.Name != nil && setGroupName(messageStore, v.JID.String(), v.Name.Name) {
+		logger.Infof("Group renamed: %s → %q", v.JID, v.Name.Name)
+	}
+}
+
+// syncGroupNames refreshes every stored group's name with one request. It
+// runs on each connect, so names missed while offline, or replaced by the
+// fallback placeholder when a lookup failed, are repaired.
+func syncGroupNames(client *whatsmeow.Client, messageStore *MessageStore) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	groups, err := client.GetJoinedGroups(ctx)
+	if err != nil {
+		logger.Warnf("Group name sync failed: %v", err)
+		return
+	}
+	renamed := 0
+	for _, g := range groups {
+		if setGroupName(messageStore, g.JID.String(), g.Name) {
+			renamed++
+		}
+	}
+	logger.Infof("Group name sync: %d groups, %d renamed", len(groups), renamed)
+}

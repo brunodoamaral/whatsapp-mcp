@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -108,7 +109,21 @@ func NewEmbedder(modelID, onnxFile string) (*Embedder, error) {
 	// 2. Download model files via go-huggingface hub.
 	repo := hub.New(modelID).WithProgressBar(false)
 
+	// The hub re-fetches the repo info online on every start, even with
+	// every file cached, and deletes the cached copy when that fails, so a
+	// start during an outage used to fall back to text-only search for the
+	// life of the process. Keep the cached info to answer it offline.
+	cachedInfo := readCachedHubInfo(modelID)
 	cfg, err := loadEmbeddingModelConfig(repo)
+	if err != nil && cachedInfo != nil {
+		if offline, stop, oerr := offlineHubRepo(modelID, cachedInfo); oerr == nil {
+			defer stop()
+			if cfg, err = loadEmbeddingModelConfig(offline); err == nil {
+				logger.Warnf("Embedding: Hugging Face unreachable, loading %s from the local cache", modelID)
+				repo = offline
+			}
+		}
+	}
 	if err != nil {
 		ort.DestroyEnvironment()
 		return nil, fmt.Errorf("load model config: %w", err)
@@ -392,6 +407,43 @@ func procMemKB() int64 {
 }
 
 // --- helper functions ported from test-embedding ---
+
+// readCachedHubInfo returns the repo info an earlier online start cached,
+// or nil.
+func readCachedHubInfo(modelID string) []byte {
+	cacheDir, err := hub.New(modelID).CacheDir()
+	if err != nil {
+		return nil
+	}
+	info, err := os.ReadFile(filepath.Join(cacheDir, "info", "main"))
+	if err != nil || len(info) == 0 {
+		return nil
+	}
+	return info
+}
+
+// offlineHubRepo returns a repo whose endpoint is a loopback server that
+// answers the hub's revision-info request with the cached info. The model
+// files themselves are then found in the cache and never requested. Call
+// stop once the embedder is built.
+func offlineHubRepo(modelID string, info []byte) (*hub.Repo, func(), error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, nil, err
+	}
+	infoPath := "/api/models/" + modelID + "/revision/main"
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != infoPath {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(info)
+	})}
+	go srv.Serve(ln)
+	repo := hub.New(modelID).WithProgressBar(false).WithEndpoint("http://" + ln.Addr().String())
+	return repo, func() { srv.Close() }, nil
+}
 
 func loadEmbeddingModelConfig(repo *hub.Repo) (embeddingModelConfig, error) {
 	path, err := repo.DownloadFile("config.json")

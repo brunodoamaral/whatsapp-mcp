@@ -350,6 +350,7 @@ func main() {
 			})
 
 		case *events.GroupInfo:
+			applyGroupRename(messageStore, v)
 			broadcaster.BroadcastGroupInfo(buildGroupInfoMessage(v))
 
 		case *events.PushName:
@@ -380,6 +381,8 @@ func main() {
 			} else if err := client.SendPresence(context.Background(), types.PresenceAvailable); err != nil {
 				logger.Warnf("Failed to send available presence: %v", err)
 			}
+
+			go syncGroupNames(client, messageStore)
 
 			// Release any waiting history sync even if a step below fails.
 			defer markContactsReady()

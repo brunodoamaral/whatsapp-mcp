@@ -609,6 +609,38 @@ adds `--also-listen 172.17.0.1/16`: NanoClaw's agents run in Docker and call
 `host.docker.internal:8080`. That listener only answers peers in that network.
 The renata unit doesn't have the flag, so containers can't reach that account.
 
+## Internet outages (2026-12-24)
+
+The link was down 06:30–15:39 and 20:20–01:35, and flaky in between. No hour
+lost messages: WhatsApp holds them while the bridge is offline. A start that
+can't connect exits and systemd retries, about once a minute. That is noisy
+but harmless. Two things were not harmless, and are fixed.
+
+**Group names: no network call on the message path (`events.go`).**
+`GetChatName` called `GetGroupInfo` for *every* live group message, inside
+whatsmeow's node handler, with whatsmeow's 75 s request timeout. On the flaky
+link renata's handler stalled 2m30s, and every message waited behind it.
+When a stall ended in a disconnect or restart, the message had been decrypted
+(its ratchet saved) but not stored or acked. The redelivery then failed as
+"old counter" and was dropped, which lost 2 of renata's messages. A failed
+lookup also *replaced* the stored name with the `Group <id>` placeholder,
+which hit 18 of renata's groups. Now the stored name is used. Renames come
+from `events.GroupInfo` (`applyGroupRename`). `syncGroupNames` refreshes every
+name with one `GetJoinedGroups` on each connect, which is also what repaired
+the 18. Only a group never seen before is looked up, with a 10 s timeout, and
+a placeholder never overwrites a real name.
+
+**Embedder offline start (`embedding.go`).** go-huggingface re-fetches the
+repo info (`/api/models/<id>/revision/main`) on every start, even when every
+file is cached. If that fails it *deletes* the cached `info/main`. So a start
+during an outage ran text-only for the life of the process. Renata did, from
+15:39 to 20:20, and was reindexed for it. `readCachedHubInfo` reads the info
+before the online attempt. On failure, `offlineHubRepo` serves it from a
+loopback server set as the repo's endpoint, so everything else comes from the
+cache. `TestEmbedderOffline` (opt-in, `EMB_OFFLINE_TEST=1`) sets `HF_ENDPOINT`
+to a closed port to check it. Don't run it without a cached `info/main`. The
+library's delete is also why this has to read first and not retry.
+
 ## Not done, on purpose
 
 Row-level or query-level auth/audit beyond "not intended to be reachable
