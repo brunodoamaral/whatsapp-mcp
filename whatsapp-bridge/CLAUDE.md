@@ -601,6 +601,14 @@ well past whatsmeow's 5 s busy timeout. `contact_names AS MATERIALIZED`
 scan of `messages`. `TestNamesQueryReadsContactsOnce` checks the plan. Any
 query that touches `wdb` blocks key writes while it runs, so keep them short.
 
+## Listening addresses (`listen.go`)
+
+The API has no authentication, so it listens on `127.0.0.1` and `::1` only
+(it used to bind every interface, open to the LAN). The main account's unit
+adds `--also-listen 172.17.0.1/16`: NanoClaw's agents run in Docker and call
+`host.docker.internal:8080`. That listener only answers peers in that network.
+The renata unit doesn't have the flag, so containers can't reach that account.
+
 ## Not done, on purpose
 
 Row-level or query-level auth/audit beyond "not intended to be reachable
@@ -646,8 +654,7 @@ runtime the bridge logs `Embedding: first batch at seqLen=… mem=…` once per 
 every 10 min `Memory: anon=… go_sys=… go_heap=… c≈…`. Here anon is RssAnon+VmSwap, and
 file-mapped cache such as bleve segments is excluded. If `c≈` grows the leak is native;
 if `go_sys` grows, set `PPROF_ADDR=127.0.0.1:6060` in the unit and diff
-`go tool pprof -base` heap snapshots. pprof gets its own localhost listener because
-the REST router binds all interfaces.
+`go tool pprof -base` heap snapshots. pprof has its own localhost listener.
 
 Guardrails kept after the incident: the service is capped via user drop-in
 `~/.config/systemd/user/whatsapp-bridge.service.d/memory.conf` (`MemoryHigh=1.5G`,

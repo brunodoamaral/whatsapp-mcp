@@ -1,6 +1,6 @@
 # WhatsApp Bridge API
 
-Base URL: `http://localhost:8080`
+Base URL: `http://localhost:8080`. The API listens on localhost only, plus the network given with `--also-listen` (Docker's bridge, for containers on the same host).
 
 ---
 

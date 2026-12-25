@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"mime"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -53,7 +54,7 @@ func splitAndTrim(s, sep string) []string {
 }
 
 // startRESTServer initialises the chi router with all API routes and starts the server.
-func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, fetcher *MediaFetcher, broadcaster *MessageBroadcaster, registry *ClientRegistry, port int) {
+func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, fetcher *MediaFetcher, broadcaster *MessageBroadcaster, registry *ClientRegistry, port int, alsoListen netip.Prefix) {
 	r := chi.NewRouter()
 
 	r.Post("/api/send", makeSendHandler(client))
@@ -67,14 +68,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, fetch
 	r.Get("/api/contacts/{jid}/avatar", makeGetAvatarHandler(client))
 	r.Get("/ws/messages", makeWSHandler(broadcaster, registry, messageStore))
 
-	serverAddr := fmt.Sprintf(":%d", port)
-	logger.Infof("Starting REST API server on %s...", serverAddr)
-
-	go func() {
-		if err := http.ListenAndServe(serverAddr, r); err != nil {
-			logger.Errorf("REST API server error: %v", err)
-		}
-	}()
+	serveREST(r, port, alsoListen)
 }
 
 func makeSendHandler(client *whatsmeow.Client) http.HandlerFunc {

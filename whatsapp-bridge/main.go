@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"flag"
+	"fmt"
 	"os"
 	"os/signal"
 	"runtime/pprof"
@@ -104,8 +105,14 @@ func main() {
 	migrateBroadcast := flag.Bool("migrate-broadcast-chats", false, "move messages stored under broadcast-list chats into the sender's DM chat, fix raw-number chat names, then exit (run with the service stopped)")
 	refillNames := flag.Bool("refill-sender-names", false, "give stored messages and DM chats a contact name where they only have a raw id, then exit (run with the service stopped, then --reindex all)")
 	port := flag.Int("port", 8080, "port for the REST/WebSocket API; give each account's instance its own")
+	alsoListenFlag := flag.String("also-listen", "", "besides localhost, serve the API on this address to peers in its network, as a CIDR (e.g. 172.17.0.1/16, Docker's bridge, for containers on this host)")
 	pairPhone := flag.String("pair-phone", "", "when logging in, request an 8-digit pairing code for this phone number (international format, digits only, e.g. 15551234567) instead of showing a QR code")
 	flag.Parse()
+	alsoListen, err := parseAlsoListen(*alsoListenFlag)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "invalid --also-listen:", err)
+		os.Exit(2)
+	}
 
 	if *backfill {
 		open := NewMessageStore
@@ -535,7 +542,7 @@ func main() {
 	startPprofServer()
 
 	// Start REST API server
-	startRESTServer(client, messageStore, mediaFetcher, broadcaster, registry, *port)
+	startRESTServer(client, messageStore, mediaFetcher, broadcaster, registry, *port, alsoListen)
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
