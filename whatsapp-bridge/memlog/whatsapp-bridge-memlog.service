@@ -1,0 +1,6 @@
+[Unit]
+Description=Sample whatsapp-bridge cgroup memory usage (see whatsapp-bridge/memlog/README.md)
+
+[Service]
+Type=oneshot
+ExecStart=/home/bruno/git/whatsapp-mcp/whatsapp-bridge/memlog/memlog.sh

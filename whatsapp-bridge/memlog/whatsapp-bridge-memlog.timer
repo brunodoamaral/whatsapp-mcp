@@ -1,0 +1,9 @@
+[Unit]
+Description=Run whatsapp-bridge memory sampler every 2 minutes
+
+[Timer]
+OnCalendar=*:0/2
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target
