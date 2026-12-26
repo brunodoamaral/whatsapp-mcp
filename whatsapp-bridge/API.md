@@ -330,6 +330,7 @@ Not intended to be reachable beyond localhost.
 chat JID to the underlying phone-number JID).
 
 Readable tables are an allowlist: `chats`, `messages`, `client_last_seen`,
+`chat_unread`, `chat_read_state`, `unhandled_messages`,
 `sqlite_master`, `json_each`/`json_tree`, `wdb.whatsmeow_contacts` and
 `wdb.whatsmeow_lid_map`. Every other `whatsapp.db` table (the device keys,
 Signal sessions, pre-keys, sender keys, app-state keys and so on) fails with
@@ -358,6 +359,31 @@ Response:
 ```
 
 `truncated: true` means more rows matched than `limit` allowed.
+
+### Unread chats
+
+`chat_unread` has one row per chat (statuses and newsletters excluded), with
+your own read state as synced from your other devices:
+
+| Column | Description |
+|---|---|
+| `chat_jid`, `name` | The chat |
+| `unread_count` | Incoming messages newer than `read_up_to` |
+| `marked_unread` | You used "mark as unread" on it, even if `unread_count` is 0 |
+| `read_up_to` | Timestamp you have read up to. `NULL` if you never read the chat |
+
+```sql
+-- unread chats
+SELECT * FROM chat_unread WHERE unread_count > 0 OR marked_unread;
+
+-- unread messages
+SELECT m.* FROM messages m JOIN chat_unread u ON u.chat_jid = m.chat_jid
+WHERE m.is_from_me = 0 AND m.timestamp > COALESCE(u.read_up_to, '');
+```
+
+Chats that existed when tracking was first deployed were assumed read at that
+moment. Reading a chat through this API does not mark it as read, and neither
+does replying through `/api/send`.
 
 ---
 

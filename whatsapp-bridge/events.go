@@ -75,6 +75,8 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	// Extract reply-to message ID if this is a reply
 	replyToID := quotedMessageID(msg.Message)
 
+	readEdit := messageStore.isEditInReadChat(msg.Info.ID, chatJID)
+
 	// Store message in database with contact's full name for indexing
 	err := messageStore.StoreMessage(
 		msg.Info.ID,
@@ -99,6 +101,19 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	if err != nil {
 		logger.Warnf("Failed to store message: %v", err)
 		return nil
+	}
+
+	if readEdit {
+		if err := messageStore.extendRead(chatJID, msg.Info.Timestamp); err != nil {
+			logger.Warnf("Failed to store read state of %s: %v", chatJID, err)
+		}
+	}
+
+	// Answering a chat from another device means having read it.
+	if msg.Info.IsFromMe {
+		if err := messageStore.MarkChatRead(chatJID, msg.Info.Timestamp, msg.Info.Timestamp); err != nil {
+			logger.Warnf("Failed to store read state of %s: %v", chatJID, err)
+		}
 	}
 
 	// An uncaptioned voice note carries its pipeline state in the broadcast,
@@ -425,6 +440,9 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 							timestamp.Format("2006-01-02 15:04:05"), sender, chatJID, content)
 					}
 				}
+			}
+			if err := messageStore.seedReadState(chatJID, conversation.GetUnreadCount()); err != nil {
+				logger.Warnf("Failed to seed read state of %s: %v", chatJID, err)
 			}
 		}
 	}

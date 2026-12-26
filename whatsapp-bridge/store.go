@@ -137,6 +137,12 @@ func newMessageStore(withIndex bool) (*MessageStore, error) {
 		PRIMARY KEY (id, chat_jid)
 	)`)
 
+	// Which messages we have read on our other devices (readstate.go).
+	if err := initReadState(db, time.Now()); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to set up read state: %v", err)
+	}
+
 	if !withIndex {
 		return &MessageStore{db: db}, nil
 	}

@@ -41,6 +41,8 @@ var queryMainAllowedTables = map[string]bool{
 	"chats":            true,
 	"messages":         true,
 	"client_last_seen": true,
+	"chat_read_state":  true,
+	"chat_unread":      true, // view over chats, messages and chat_read_state
 	// raw_json there (and in messages) has every bytes field, media keys
 	// included, stripped before it is stored (extract.go's richJSON).
 	"unhandled_messages": true,

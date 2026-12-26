@@ -349,6 +349,12 @@ func main() {
 				State:    string(v.State),
 			})
 
+		case *events.Receipt:
+			handleReadReceipt(client, messageStore, v)
+
+		case *events.MarkChatAsRead:
+			handleMarkChatAsRead(client, messageStore, v)
+
 		case *events.GroupInfo:
 			applyGroupRename(messageStore, v)
 			broadcaster.BroadcastGroupInfo(buildGroupInfoMessage(v))
@@ -418,7 +424,13 @@ func main() {
 				appstate.WAPatchRegularHigh,
 				appstate.WAPatchRegular,
 			} {
+				// A full sync emits no events by default, which would lose
+				// chats marked read/unread while we were offline. Only this
+				// patch carries them; the contacts one must stay silent, or
+				// whatsmeow stores its contacts one by one.
+				client.EmitAppStateEventsOnFullSync = patchName == appstate.WAPatchRegularLow
 				err := client.FetchAppState(context.Background(), patchName, true, false)
+				client.EmitAppStateEventsOnFullSync = false
 				if err != nil {
 					logger.Infof("Error syncing %s: %v", patchName, err)
 				} else {

@@ -641,6 +641,30 @@ cache. `TestEmbedderOffline` (opt-in, `EMB_OFFLINE_TEST=1`) sets `HF_ENDPOINT`
 to a closed port to check it. Don't run it without a cached `info/main`. The
 library's delete is also why this has to read first and not retry.
 
+## Own read/unread state (`readstate.go`, 2026-12-26)
+
+Consumers read the `chat_unread` view through `/api/query` (see `API.md`).
+The state is `chat_read_state`: `read_up_to` per chat, plus the manual
+"mark as unread" flag. It isn't columns on `chats` because `StoreChat` and
+`GetChatName` use `INSERT OR REPLACE`, which would wipe them.
+
+- **Three sources:** our own read receipts (`read-self`, or `read` with
+  `IsFromMe`, depending on the read-receipts privacy setting),
+  `events.MarkChatAsRead`, and our own messages from another device.
+  `/api/send` doesn't count: an automated reply isn't us reading the chat.
+- **A receipt's chat is found by message ID**, not by its JID, because the
+  chat may be stored under its LID, its PN or (broadcast lists) the sender's DM.
+- **Marks made while offline** only come with the full app-state sync on
+  connect, which emits no events by default. `EmitAppStateEventsOnFullSync` is
+  on for `regular_low` only. On the contacts patch it would replace whatsmeow's
+  bulk contact insert with one insert per contact. Every connect replays old
+  marks, so `updated_at` decides which action is newer.
+- **Baseline:** when the table is created, existing chats are taken as read.
+  After a new pairing, history sync's `UnreadCount` seeds the state.
+- **Edits** replace the row with a newer timestamp. In a chat with nothing
+  unread, `read_up_to` moves along with it. In a chat that also has unread
+  messages, an edited older message does count as unread.
+
 ## Not done, on purpose
 
 Row-level or query-level auth/audit beyond "not intended to be reachable
